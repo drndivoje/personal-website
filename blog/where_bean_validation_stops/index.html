@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Where Bean Validation Stops: Conditional and Cross-Field Rules in Java</title>
+<meta name="description" content="Where Bean Validation Stops: Conditional and Cross-Field Rules in Java">
+<meta name="author" content="Ivan Doskovic">
+<meta property="og:title" content="Where Bean Validation Stops: Conditional and Cross-Field Rules in Java">
+<meta property="og:description" content="Where Bean Validation Stops: Conditional and Cross-Field Rules in Java">
+<meta property="og:url" content="https://drnd.rocks/blog/where_bean_validation_stops">
+<meta property="og:image" content="https://drnd.rocks/image.jpg">
+<link rel="canonical" href="https://drnd.rocks/blog/where_bean_validation_stops">
+<link rel="stylesheet" href="/css/main.css">
+</head>
+
+<body>
+    <header>
+    <nav>
+        <ul class="menu">
+            <li><a href="https://drnd.rocks/">Home</a></li>
+            
+                <li><a href="https://drnd.rocks/blog">Blog</a></li>
+            
+                <li><a href="https://drnd.rocks/projects">Projects</a></li>
+            
+        </ul>
+    </nav>
+</header></div>
+
+    
+    
+    <div class="page">
+        <div class="post-meta">
+    <div class="meta-left">
+        <div class="publish-date">Published on: December 17, 2026</div>
+        
+        <div class="tags">Tags:
+            
+            <span class="tag"><a href="/tags/Vluent">#Vluent</a></span>
+            
+            <span class="tag"><a href="/tags/Java">#Java</a></span>
+            
+            <span class="tag"><a href="/tags/Spring">#Spring</a></span>
+            
+        </div>
+        
+    </div>
+    
+</div>
+        <p><h1>Where Bean Validation Stops: Conditional and Cross-Field Rules in Java</h1>
+
+<p>Bean Validation is one of the things in Java that just works. You put <a href="https://jakarta.ee/specifications/bean-validation/3.1/apidocs/jakarta/validation/constraints/NotBlank.html" target="_blank">@NotBlank</a> on a field, <a href="https://jakarta.ee/specifications/bean-validation/3.1/apidocs/jakarta/validation/Valid.html" target="_blank">@Valid</a> on a controller argument, and Spring returns a 400 with a list of errors. For simple checks I do not want anything else.</p>
+
+<p>The problems start when a rule depends on another field. Take a loan application as an example. The income must be at least 40,000, but only if the applicant is self-employed and applies alone. The tax ID is required, but only for self-employed applicants. The end date must be after the start date. None of these fit into an annotation on one field.</p>
+
+<h2>The custom constraint way</h2>
+
+<p>With Hibernate Validator (per Jakarta validation specification), the usual answer is a custom class-level constraint:</p>
+
+<pre><code class="language-java">@Constraint(validatedBy = SelfEmployedIncomeValidator.class)
+@interface SelfEmployedIncome { /* message, groups, payload */ }
+
+class SelfEmployedIncomeValidator
+    implements ConstraintValidator&lt;SelfEmployedIncome, LoanApplicationRequest&gt; {
+
+  public boolean isValid(LoanApplicationRequest app, ConstraintValidatorContext ctx) {
+    if (!app.isSelfEmployed() || !app.coApplicants().isEmpty()) return true;
+    if (app.income().compareTo(MIN_INCOME) &gt;= 0) return true;
+    ctx.disableDefaultConstraintViolation();
+    ctx.buildConstraintViolationWithTemplate(&quot;{income.selfEmployed}&quot;)
+        .addPropertyNode(&quot;income&quot;)
+        .addConstraintViolation();
+    return false;
+  }
+}
+</code></pre>
+
+<p>It works, but the condition, the rule and the error path all end up in one <a href="https://jakarta.ee/specifications/bean-validation/3.1/apidocs/jakarta/validation/ConstraintValidator.html" target="_blank">isValid()</a> method. The tax ID rule needs the same &ldquo;is self-employed&rdquo; condition, so it gets its own annotation, its own validator and its own copy of the condition. After a few of these, the business rules are spread over many small classes and are hard to read as a whole.</p>
+
+<h2>The same rules with Vluent</h2>
+
+<p>In <a href="https://github.com/drndivoje/vluent" target="_blank">Vluent</a> a condition is a plain <a href="https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/function/Predicate.html" target="_blank">Predicate</a> and a rule is a <a href="https://github.com/drndivoje/vluent/blob/master/vluent/src/main/java/io/github/drndivoje/vluent/api/Validator.java" target="_blank">Validator&lt;T&gt;</a>. Both are named objects, so you write them once and combine them:</p>
+
+<pre><code class="language-java">static final Predicate&lt;LoanApplicationRequest&gt; IS_SELF_EMPLOYED =
+    request -&gt; &quot;SELF_EMPLOYED&quot;.equals(request.employment());
+
+static final Predicate&lt;LoanApplicationRequest&gt; HAS_CO_APPLICANTS =
+    request -&gt; !request.coApplicants().isEmpty();
+
+static final Validator&lt;BigDecimal&gt; SELF_EMPLOYED_INCOME =
+    min(new BigDecimal(&quot;40000&quot;))
+        .withCode(&quot;income.selfEmployed&quot;)
+        .withMessage(&quot;must be at least 40,000 if you are self-employed and apply alone&quot;);
+</code></pre>
+
+<p>The validator for the request then reads almost like the policy:</p>
+
+<pre><code class="language-java">@Component
+public class LoanApplicationValidator extends DelegatingValidator&lt;LoanApplicationRequest&gt; {
+
+  public LoanApplicationValidator() {
+    super(
+        Vluent.validator(LoanApplicationRequest.class)
+            .when(IS_SELF_EMPLOYED.and(HAS_CO_APPLICANTS.negate()), rules -&gt; rules
+                .field(&quot;income&quot;, LoanApplicationRequest::income, SELF_EMPLOYED_INCOME))
+            .when(IS_SELF_EMPLOYED, rules -&gt; rules
+                .field(&quot;taxId&quot;, LoanApplicationRequest::taxId, notBlank()))
+            .build());
+  }
+}
+</code></pre>
+
+<p><em>IS_SELF_EMPLOYED</em> is used twice, without copying it. <em>SELF_EMPLOYED_INCOME</em> can be tested with one value, without Spring and without building a whole request. The error path is just the field name.</p>
+
+<p>Because the class is a Spring bean of type <a href="https://github.com/drndivoje/vluent/blob/master/vluent/src/main/java/io/github/drndivoje/vluent/api/Validator.java" target="_blank">Validator&lt;LoanApplicationRequest&gt;</a>, the Spring Boot starter runs it for every <a href="https://jakarta.ee/specifications/bean-validation/3.1/apidocs/jakarta/validation/Valid.html" target="_blank">@Valid</a> argument of that type. The controller stays the same:</p>
+
+<pre><code class="language-java">@PostMapping(&quot;/users/{id}/loan-applications&quot;)
+public ResponseEntity&lt;LoanApplicationResponse&gt; submit(
+    @PathVariable String id, @RequestBody @Valid LoanApplicationRequest request) { ... }
+</code></pre>
+
+<p>A self-employed applicant with a low income and no tax ID gets both errors at once:</p>
+
+<pre><code class="language-json">&quot;errors&quot;: [
+  { &quot;field&quot;: &quot;income&quot;, &quot;code&quot;: &quot;income.selfEmployed&quot;, &quot;message&quot;: &quot;must be at least 40,000 if you are self-employed and apply alone&quot; },
+  { &quot;field&quot;: &quot;taxId&quot;,  &quot;code&quot;: &quot;NotBlank&quot;,            &quot;message&quot;: &quot;must not be blank&quot; }
+]
+</code></pre>
+
+<p>You do not have to give up annotations for this. If the request also has <a href="https://jakarta.ee/specifications/bean-validation/3.1/apidocs/jakarta/validation/constraints/NotBlank.html" target="_blank">@NotBlank</a> or <a href="https://jakarta.ee/specifications/bean-validation/3.1/apidocs/jakarta/validation/constraints/Size.html" target="_blank">@Size</a> on its fields, Hibernate Validator still runs them, and their errors end up in the same list.</p>
+
+<h2>What else is there</h2>
+
+<p>The example application in the <a href="https://github.com/drndivoje/vluent/tree/master/example">repository</a> shows more than this post:</p>
+
+<ul>
+<li>cross-field rules like &ldquo;the end date must be after the start date&rdquo;</li>
+<li>rules on a JPA entity with <a href="https://github.com/drndivoje/vluent/blob/master/vluent/src/main/java/io/github/drndivoje/vluent/api/ValidateBeanWith.java" target="_blank">@ValidateBeanWith</a>, which Hibernate runs on every insert and update.</li>
+</ul>
+
+<p>Vluent can also be used standalone, in any Java 21 project, with no required dependencies. Spring and Hibernate Validator, the reference implementation of the Jakarta Bean Validation specification, are optional integrations: you add them only if you need them. The core library is on Maven Central as <a href="https://central.sonatype.com/artifact/io.github.drndivoje/vluent/0.0.6/overview" target="_blank">io.github.drndivoje:vluent</a>, and the Spring Boot integration as <a href="https://central.sonatype.com/artifact/io.github.drndivoje/vluent-spring-boot-starter/0.0.6" target="_blank">io.github.drndivoje:vluent-spring-boot-starter</a>.</p>
+</p>
+        <footer>
+    <p>&copy; 2026 Ivan Doskovic - Built with <a href="https://github.com/drndivoje/PersonalPageGen" target="_blank" >Personal Page Gen</a></p>
+    
+</footer>
+</body>
+
+</html>
